@@ -1,0 +1,65 @@
+name: Publish release
+
+on:
+  push:
+    paths:
+      - "release/manifest.json"
+      - "release/notes-*.md"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download and publish release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 - <<'PY'
+          import hashlib, json, pathlib, urllib.request
+          manifest = json.load(open("release/manifest.json", encoding="utf-8"))
+          for asset in manifest["assets"]:
+              target = pathlib.Path("dist") / asset["name"]
+              if "parts" in asset:
+                  with target.open("wb") as out:
+                      for part in asset["parts"]:
+                          tmp = pathlib.Path("dist") / "part.tmp"
+                          urllib.request.urlretrieve(part["url"], tmp)
+                          data = tmp.read_bytes()
+                          if hashlib.sha256(data).hexdigest() != part["sha256"]:
+                              raise SystemExit(f"SHA-256 mismatch for a part of {asset['name']}")
+                          out.write(data)
+                          tmp.unlink()
+              else:
+                  urllib.request.urlretrieve(asset["url"], target)
+              digest = hashlib.sha256(target.read_bytes()).hexdigest()
+              if digest != asset["sha256"]:
+                  raise SystemExit(f"SHA-256 mismatch for {asset['name']}")
+          PY
+          TAG="$(python3 -c 'import json; print(json.load(open("release/manifest.json"))["tag"])')"
+          TITLE="$(python3 -c 'import json; print(json.load(open("release/manifest.json"))["title"])')"
+          NOTES="$(python3 -c 'import json; print(json.load(open("release/manifest.json"))["notes"])')"
+          PRERELEASE="$(python3 -c 'import json; print(str(json.load(open("release/manifest.json")).get("prerelease", False)).lower())')"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES" --prerelease
+            else
+              gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES" --latest
+            fi
+          else
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release create "$TAG" dist/* --title "$TITLE" --notes-file "$NOTES" --prerelease
+            else
+              gh release create "$TAG" dist/* --title "$TITLE" --notes-file "$NOTES" --latest
+            fi
+          fi
